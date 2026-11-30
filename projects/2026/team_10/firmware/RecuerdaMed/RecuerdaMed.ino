@@ -13,22 +13,24 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include "BluetoothSpeaker.h"
+#include "LocalConfig.h"
 
 // ---------------------------------------------------------------------------
-// Configuracion de red y MQTT (editar aca segun el entorno)
+// Configuracion de red y MQTT (credenciales en LocalConfig.h)
 // ---------------------------------------------------------------------------
-// Red WiFi real del hogar/facultad. Canal 0 = auto-scan (Wokwi fijaba 6).
-const char* WIFI_SSID = "Fibertel WiFi804 2.4GHz";
-const char* WIFI_PASSWORD = "00443827043";
+// Canal 0 = auto-scan (Wokwi fijaba 6).
 const uint8_t WIFI_CANAL = 0; // 0 = el ESP32 escanea y elige el canal del router
 
 // Broker MQTT local: el Mosquitto del docker-compose corre en la maquina del
-// backend (IP de la red local), puerto 1883. El backend ya escucha ese broker.
-const char* MQTT_BROKER = "192.168.0.78";
+// backend (IP de la red local en LocalConfig.h), puerto 1883.
 const uint16_t MQTT_PORT = 1883;
+const uint16_t API_PORT = 8080; // voz generada por el backend en la misma maquina
 
 // GUID del device tal como esta dado de alta en el backend (seed dev ESP32-01).
-const char* DEVICE_ID = "0d3a7287-5d1b-4593-9359-94f7133d86cf";
+const char* DEVICE_ID = "e4a3d7ac-d839-40dc-890b-0fa47284511f";
 
 const unsigned long TIEMPO_MAX_WIFI_MS = 35000UL; // timeout de la conexion WiFi (scan lento en redes con muchos APs)
 const unsigned long RECONEXION_MQTT_MS = 3000UL;  // reintento MQTT cada 3s si cayo
@@ -46,6 +48,12 @@ const uint8_t PIN_BUZZER       = 21; // fisico: D21 (buzzer pasivo)
 const uint8_t PIN_BTN_SNOOZE   = 16; // fisico: D16 (INPUT_PULLUP: LOW = presionado)
 const uint8_t PIN_BTN_CONFIRMA = 5;  // fisico: pin 5 (INPUT_PULLUP: LOW = presionado)
 const uint8_t PIN_LDR          = 34; // ADC1_CH6
+
+// LCD 16x2 por I2C (pines D4 y D22 elegidos)
+const uint8_t PIN_I2C_SDA = 4;   // D4 (SDA)
+const uint8_t PIN_I2C_SCL = 22;  // D22 (SCL)
+const uint8_t LCD_ADDR    = 0x27; // PCF8574 (si no muestra texto, probar 0x3F)
+LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
 
 // Snooze: el device manda los segundos y el backend los respeta tal cual.
 // PRUEBAS: 60 = 1 min. PRODUCCION: 300 = 5 min (default server-side).
@@ -67,6 +75,9 @@ EstadoDispositivo estado = IDLE;
 String medicationIdActivo = "";
 String nombreActivo = "";
 String dosajeActivo = "";
+String scheduleIdActivo = "";
+String firmaAlertas = "";
+bool vozSolicitada = false;
 
 // ---------------------------------------------------------------------------
 // Melodia ascendente Do-Mi-Sol-Do (misma maquina de pasos no bloqueante de F1)
@@ -96,6 +107,9 @@ PubSubClient client(wifiClient);
 
 String topicState;  // recuerdamed/{DEVICE_ID}/state
 String topicEvents; // recuerdamed/{DEVICE_ID}/events
+String topicBluetoothConfig; // seleccion persistente del parlante
+String topicBluetoothScan;   // orden de busqueda desde el dashboard
+String topicBluetoothReport; // resultados y estado del ESP32
 String clientId;    // unico por boot (para no chocar con un broker con sesion vieja)
 
 unsigned long tUltimoParpadeo = 0;
@@ -116,6 +130,12 @@ unsigned long tUltimoBtnConfirma = 0;
 bool conectandoWifi = false;
 unsigned long tInicioWifi = 0;
 unsigned long tUltimoIntentoMqtt = 0;
+
+// LCD: estado de la pantalla
+bool lcdEncendida = false;
+bool lcdMostrandoConfirmacion = false;
+unsigned long tConfirmacionLcd = 0;
+const unsigned long DURACION_CONFIRMACION_LCD = 2500; // 2.5 segundos visible antes de apagar
 
 // ---------------------------------------------------------------------------
 // Melodia no bloqueante (identica a la Fase 1)
@@ -168,6 +188,82 @@ void detenerMelodia() {
 }
 
 // ---------------------------------------------------------------------------
+// LCD 16x2 — control de backlight y contenido
+// ---------------------------------------------------------------------------
+void lcdEncender() {
+  if (!lcdEncendida) {
+    lcd.backlight();
+    lcdEncendida = true;
+  }
+}
+
+void lcdApagar() {
+  lcd.clear();
+  lcd.noBacklight();
+  lcdEncendida = false;
+  lcdMostrandoConfirmacion = false;
+}
+
+// Limpia los ceros decimales innecesarios (ej: "500.000 mg" -> "500 mg", "1.500 g" -> "1.5 g")
+String limpiarDecimalesDosis(const String& str) {
+  int dotIndex = str.indexOf('.');
+  if (dotIndex == -1) return str;
+
+  int endIndex = dotIndex + 1;
+  while (endIndex < str.length() && isDigit(str.charAt(endIndex))) {
+    endIndex++;
+  }
+
+  if (endIndex == dotIndex + 1) return str;
+
+  int lastNonZero = endIndex - 1;
+  while (lastNonZero > dotIndex && str.charAt(lastNonZero) == '0') {
+    lastNonZero--;
+  }
+
+  String resultado = str.substring(0, dotIndex);
+  if (lastNonZero > dotIndex) {
+    resultado += str.substring(dotIndex, lastNonZero + 1);
+  }
+  if (endIndex < str.length()) {
+    resultado += str.substring(endIndex);
+  }
+
+  return resultado;
+}
+
+void lcdMostrarMedicamento(const String& nombre, const String& dosaje) {
+  lcdEncender();
+  lcd.clear();
+  // Linea 1: nombre del medicamento (truncado a 16 caracteres)
+  lcd.setCursor(0, 0);
+  lcd.print(nombre.substring(0, 16));
+  // Linea 2: dosis formateada sin ceros decimales innecesarios (ej: "x500 mg", "x1.5 g")
+  lcd.setCursor(0, 1);
+  if (dosaje.length() > 0) {
+    String dosisLimpia = limpiarDecimalesDosis(dosaje);
+    String linea2 = (dosisLimpia.startsWith("x") || dosisLimpia.startsWith("X")) ? dosisLimpia : (String("x") + dosisLimpia);
+    lcd.print(linea2.substring(0, 16));
+  }
+}
+
+void lcdMostrarConfirmacion() {
+  lcdEncender();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Toma Confirmada");
+  lcdMostrandoConfirmacion = true;
+  tConfirmacionLcd = millis();
+}
+
+void lcdActualizar(unsigned long tActual) {
+  // Apagar la pantalla cuando el mensaje de confirmacion expire
+  if (lcdMostrandoConfirmacion && tActual - tConfirmacionLcd >= DURACION_CONFIRMACION_LCD) {
+    lcdApagar();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Conectividad
 // ---------------------------------------------------------------------------
 void conectarWiFi() {
@@ -184,7 +280,8 @@ void conectarWiFi() {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD, WIFI_CANAL);
     Serial.printf("[WIFI] Conectando a %s...\n", WIFI_SSID);
   } else if (millis() - tInicioWifi >= TIEMPO_MAX_WIFI_MS) {
-    Serial.println("[ERROR] Timeout WiFi -> reintentando");
+    Serial.printf("[ERROR] Timeout WiFi (status=%d, heap libre=%u) -> reintentando\n",
+      static_cast<int>(WiFi.status()), static_cast<unsigned int>(ESP.getFreeHeap()));
     conectandoWifi = false;
     WiFi.disconnect(true, true);
   }
@@ -201,6 +298,9 @@ void conectarMQTT() {
   if (client.connect(clientId.c_str())) {
     Serial.println("[MQTT] Conectado");
     client.subscribe(topicState.c_str(), 1);
+    client.subscribe(topicBluetoothConfig.c_str(), 1);
+    client.subscribe(topicBluetoothScan.c_str(), 1);
+    bluetoothRequestStatusReport();
     Serial.printf("[MQTT] Suscrito a %s (QoS 1)\n", topicState.c_str());
     // Al reconectar, el broker reentrega el state RETAINED: el device queda
     // sincronizado sin hacer nada extra.
@@ -215,9 +315,8 @@ void conectarMQTT() {
 void manejarState(const byte* payload, unsigned int length) {
   // ArduinoJson v7: JsonDocument crece solo (memoria dinamica), no hace falta
   // dimensionar como en v6 (StaticJsonDocument). Quien si hay que dimensionar
-  // es el buffer de recepcion MQTT (setBufferSize 2048 abajo): el snapshot real
-  // con ~10 nextDoses + alerts pesa ~1KB y el default de PubSubClient (256
-  // bytes) lo truncaria.
+  // es el buffer de recepcion MQTT (setBufferSize 8192 abajo): el snapshot
+  // incluye horarios futuros, alertas y sus mensajes opcionales.
   JsonDocument doc;
   DeserializationError error = deserializeJson(doc, payload, length);
   if (error) {
@@ -228,6 +327,16 @@ void manejarState(const byte* payload, unsigned int length) {
   JsonArrayConst alerts = doc["alerts"].as<JsonArrayConst>();
   bool snoozedState = doc["snoozed"] | false;
   bool missed = doc["missed"] | false;
+  const String firmaAnterior = firmaAlertas;
+  const EstadoDispositivo estadoAnterior = estado;
+  firmaAlertas = "";
+  for (JsonObjectConst alert : alerts) {
+    firmaAlertas += alert["scheduleId"].as<String>();
+    firmaAlertas += alert["scheduledUtc"].as<String>();
+    firmaAlertas += alert["dosage"].as<String>();
+    firmaAlertas += alert["message"].as<String>();
+    firmaAlertas += '|';
+  }
 
   if (alerts.size() > 0) {
     // El device alerta por el PRIMERO de la lista; el resto es informativo.
@@ -235,23 +344,42 @@ void manejarState(const byte* payload, unsigned int length) {
     medicationIdActivo = primerAlert["medicationId"].as<String>();
     nombreActivo = primerAlert["name"].as<String>();
     dosajeActivo = primerAlert["dosage"].as<String>();
-  } else {
+    scheduleIdActivo = primerAlert["scheduleId"].as<String>();
+  } else if (!snoozedState) {
+    // Solo limpiamos los datos si NO estamos en estado SNOOZE
     medicationIdActivo = "";
     nombreActivo = "";
     dosajeActivo = "";
+    scheduleIdActivo = "";
+  }
+
+  if (alerts.size() == 0 || estadoAnterior != ALERTANDO || firmaAnterior != firmaAlertas) {
+    bluetoothStopSpeech();
+    vozSolicitada = false;
   }
 
   // La transicion de estado la decide SOLO el server: hay alert -> ALERTANDO;
   // sino, snoozed -> SNOOZE; sino -> IDLE. No hay scheduler ni reloj local.
   if (alerts.size() > 0) {
     estado = ALERTANDO;
+    if (!lcdMostrandoConfirmacion) {
+      lcdMostrarMedicamento(nombreActivo, dosajeActivo);
+    }
     Serial.printf("[ALERTA] -> %s (%s)\n", nombreActivo.c_str(), dosajeActivo.c_str());
     Serial.printf("[DISPLAY] -> TOMAR AHORA: %s\n", nombreActivo.c_str());
   } else if (snoozedState) {
     estado = SNOOZE;
+    // LCD: mantener en pantalla el medicamento y la dosis hasta que se confirme la toma
+    if (!lcdMostrandoConfirmacion) {
+      lcdMostrarMedicamento(nombreActivo, dosajeActivo);
+    }
     Serial.println("[DISPLAY] -> SNOOZE activo");
   } else {
     estado = IDLE;
+    // Solo apagar si no esta mostrando activamente "Toma Confirmada" (deja que expire sola)
+    if (!lcdMostrandoConfirmacion) {
+      lcdApagar();
+    }
     Serial.println("[DISPLAY] -> TODO AL DIA");
   }
 
@@ -287,6 +415,16 @@ void publicarEvento(const char* tipo, const char* medicationId, int snoozeSecond
 void callbackMqtt(char* topic, byte* payload, unsigned int length) {
   if (String(topic) == topicState) {
     manejarState(payload, length);
+  } else if (String(topic) == topicBluetoothConfig) {
+    JsonDocument doc;
+    if (deserializeJson(doc, payload, length) == DeserializationError::Ok) {
+      const char* selected = doc["address"].as<const char*>();
+      bluetoothSetTarget(selected);
+      Serial.printf("[BT] Parlante seleccionado: %s\n", selected ? selected : "ninguno");
+    }
+  } else if (String(topic) == topicBluetoothScan) {
+    bluetoothStartScan();
+    Serial.println("[BT] Busqueda solicitada desde el dashboard");
   }
 }
 
@@ -345,7 +483,7 @@ void actualizarActuadores(unsigned long tActual) {
       estadoLedRojo = !estadoLedRojo;
       digitalWrite(PIN_LED_ROJO, estadoLedRojo);
     }
-    if (!esNoche) {
+    if (!esNoche && bluetoothUseBuzzer()) {
       if (!buzzerSonando) {
         buzzerSonando = true;
         pasoMelodia = 0;
@@ -359,7 +497,7 @@ void actualizarActuadores(unsigned long tActual) {
   } else if (estado == SNOOZE) {
     // LED RGB AZUL fijo (alarma pospuesta), sin melodia
     setColorRgb(false, false, true);
-    if (buzzerSonando) detenerMelodia();
+      if (buzzerSonando) detenerMelodia();
   } else { // IDLE
     // LED RGB VERDE fijo (todo al dia)
     setColorRgb(false, true, false);
@@ -381,6 +519,7 @@ void actualizarBotones(unsigned long tActual) {
     tUltimoBtnConfirma = tActual;
     publicarEvento("taken", medicationIdActivo.c_str(), 0);
     Serial.printf("[CONFIRMADO] Dosis tomada: %s (%s)\n", nombreActivo.c_str(), dosajeActivo.c_str());
+    lcdMostrarConfirmacion();
     // Feedback local: 3 parpadeos verdes del RGB (el state del server re-pinta
     // el LED segun corresponda al terminar).
     iniciarFeedbackVerde();
@@ -409,22 +548,32 @@ void setup() {
   pinMode(PIN_BTN_SNOOZE, INPUT_PULLUP);
   pinMode(PIN_BTN_CONFIRMA, INPUT_PULLUP);
 
+  // LCD 16x2 por I2C en pines elegidos: SDA = D4, SCL = D22
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  lcd.init();
+  lcd.clear();
+  lcd.noBacklight(); // arranca apagada en todo momento
+  Serial.printf("[LCD] Inicializada en SDA=GPIO%d, SCL=GPIO%d (backlight OFF)\n", PIN_I2C_SDA, PIN_I2C_SCL);
+
   randomSeed(analogRead(PIN_LDR) ^ micros());
 
   clientId = String("recuerdamed-device-") + String(random(0x7FFFFFFF), HEX);
   topicState = String("recuerdamed/") + DEVICE_ID + "/state";
   topicEvents = String("recuerdamed/") + DEVICE_ID + "/events";
+  topicBluetoothConfig = String("recuerdamed/") + DEVICE_ID + "/bluetooth/config";
+  topicBluetoothScan = String("recuerdamed/") + DEVICE_ID + "/bluetooth/scan";
+  topicBluetoothReport = String("recuerdamed/") + DEVICE_ID + "/bluetooth/report";
 
   client.setServer(MQTT_BROKER, MQTT_PORT);
   client.setCallback(callbackMqtt);
-  // El snapshot de state (alerts + nextDoses de 6 dias) puede superar facilmente
-  // los 5KB cuando hay varias medicaciones; 8192 da margen sin tocar la RAM del
-  // ESP32 (el default de PubSubClient de 256 bytes ni siquiera alcanza).
+  // The normal retained snapshot needs room for alerts and future doses.
   client.setBufferSize(8192);
 
   Serial.printf("[SISTEMA] Device: %s\n", DEVICE_ID);
   Serial.printf("[SISTEMA] State topic: %s\n", topicState.c_str());
   Serial.printf("[SISTEMA] Events topic: %s\n", topicEvents.c_str());
+
+  if (!bluetoothBegin()) Serial.println("[BT] No se pudo inicializar Bluetooth Classic/A2DP");
 
   conectarWiFi(); // dispara la conexion; se completa en el loop sin bloquear
 }
@@ -441,10 +590,25 @@ void loop() {
       client.loop();
     }
   }
+  bluetoothLoop(client, topicBluetoothReport);
+
+  // Una locucion por inicio de alarma; si el parlante se desconecta, el buzzer
+  // retoma la alarma y se vuelve a solicitar voz cuando reconecte.
+  if (!bluetoothIsConnected()) vozSolicitada = false;
+  if (estado == ALERTANDO && bluetoothIsConnected() && !vozSolicitada &&
+      scheduleIdActivo.length() && WiFi.status() == WL_CONNECTED) {
+    String url = String("http://") + MQTT_BROKER + ":" + API_PORT +
+      "/api/devices/" + DEVICE_ID + "/speech";
+    vozSolicitada = bluetoothQueueSpeech(url);
+    if (vozSolicitada) Serial.printf("[VOZ] Solicitada para %s\n", nombreActivo.c_str());
+  }
 
   // 2. FSM: actuadores segun el estado que mando el server
   actualizarActuadores(tActual);
 
-  // 3. Botones -> eventos MQTT (taken / snoozed)
+  // 3. LCD: apagar tras el mensaje de confirmacion
+  lcdActualizar(tActual);
+
+  // 4. Botones -> eventos MQTT (taken / snoozed)
   actualizarBotones(tActual);
 }

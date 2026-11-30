@@ -11,6 +11,7 @@ interface HeaderProps {
 const TABS: { id: TabId; label: string }[] = [
   { id: "today", label: "Línea de Hoy" },
   { id: "inventory", label: "Medicamentos" },
+  { id: "bluetooth", label: "Parlante Bluetooth" },
   { id: "log", label: "Registro / Bitácora" },
 ];
 

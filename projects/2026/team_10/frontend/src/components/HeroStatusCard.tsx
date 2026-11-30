@@ -25,6 +25,7 @@ export function HeroStatusCard({
     adherence && total > 0 ? Math.round((adherence.taken / total) * 100) : 0;
   const nextDose = state?.nextDoses?.[0] ?? null;
   const online = connectionStatus === "connected" || connectionStatus === "reconnecting";
+  const alarmLabel = state?.snoozed ? "Pospuesta" : state?.alerts.length ? "Activa" : "Inactiva";
 
   return (
     <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm">
@@ -44,7 +45,7 @@ export function HeroStatusCard({
                 }`}
               >
                 <span className={`h-1.5 w-1.5 rounded-full ${online ? "bg-emerald-500" : "bg-rose-500"}`} />
-                ESP32 {online ? "en línea" : "sin conexión"}
+                Servidor {online ? "conectado" : "sin conexión"}
               </span>
             </div>
           </div>
@@ -62,7 +63,7 @@ export function HeroStatusCard({
             <p className="text-xs text-slate-500">Alarma sonora</p>
             <p className="flex items-center gap-1 font-bold text-slate-900">
               <Bell className="h-3.5 w-3.5 text-teal-600" aria-hidden="true" />
-              {state?.snoozed ? "Pospuesta" : "Activa"}
+              {alarmLabel}
             </p>
           </div>
         </div>

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { DoseEvent, Medication } from "../types";
+import { formatDosage } from "../dosage";
 import {
   dateKeyOf,
   dayBitForKey,
@@ -166,11 +167,9 @@ export function LineaDeHoy({ medications, events, timeZoneId }: LineaDeHoyProps)
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <p className="truncate text-sm font-semibold text-slate-800">
                         {row.medication.name}
-                        {row.medication.dosage && (
-                          <span className="ml-1.5 font-normal text-slate-500">
-                            {row.medication.dosage}
-                          </span>
-                        )}
+                        <span className="ml-1.5 font-normal text-slate-500">
+                          {formatDosage(row.medication.dosageAmount, row.medication.dosageUnit)}
+                        </span>
                       </p>
                       {statusUi && (
                         <span

@@ -86,11 +86,11 @@ public static class DevicesEndpoints
                     .Where(m => m.IsActive)
                     .OrderBy(m => m.Name)
                     .Select(m => new MedicationResponse(
-                        m.Id, m.Name, m.Dosage, m.IsActive,
+                        m.Id, m.Name, m.DosageAmount, m.DosageUnit, m.IsActive,
                         m.Schedules
                             .Where(s => s.IsActive)
                             .OrderBy(s => s.LocalTime)
-                            .Select(s => new ScheduleResponse(s.Id, s.LocalTime, s.DaysOfWeek, s.IsActive))
+                            .Select(s => new ScheduleResponse(s.Id, s.LocalTime, s.DaysOfWeek, s.IsActive, s.Message))
                             .ToList()))
                     .ToList()))
             .FirstOrDefaultAsync(ct);
@@ -133,14 +133,17 @@ public static class DevicesEndpoints
     }
 
     private static async Task<IResult> SoftDeleteAsync(
-        Guid id, AppDbContext db, StateChangeSignal signal, CancellationToken ct)
+        Guid id, AppDbContext db, StateChangeSignal signal, MqttService mqtt, CancellationToken ct)
     {
         var device = await db.Devices.FirstOrDefaultAsync(d => d.Id == id && d.IsActive, ct);
         if (device is null)
             return Results.NotFound();
 
         device.IsActive = false;
+        device.BluetoothSpeakerAddress = null;
+        device.BluetoothSpeakerName = null;
         await db.SaveChangesAsync(ct);
+        await mqtt.PublishBluetoothConfigurationAsync(device, ct);
 
         // Drop the device from the publisher's active set without waiting.
         signal.Notify();

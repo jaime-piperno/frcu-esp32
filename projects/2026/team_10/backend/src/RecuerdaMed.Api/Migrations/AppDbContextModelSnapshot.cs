@@ -33,6 +33,14 @@ namespace RecuerdaMed.Api.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<string>("BluetoothSpeakerAddress")
+                        .HasMaxLength(17)
+                        .HasColumnType("character varying(17)");
+
+                    b.Property<string>("BluetoothSpeakerName")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
                     b.Property<DateTime>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -117,6 +125,10 @@ namespace RecuerdaMed.Api.Migrations
                     b.Property<TimeOnly>("LocalTime")
                         .HasColumnType("time without time zone");
 
+                    b.Property<string>("Message")
+                        .HasMaxLength(300)
+                        .HasColumnType("character varying(300)");
+
                     b.Property<Guid>("MedicationId")
                         .HasColumnType("uuid");
 
@@ -136,10 +148,12 @@ namespace RecuerdaMed.Api.Migrations
                     b.Property<Guid>("DeviceId")
                         .HasColumnType("uuid");
 
-                    b.Property<string>("Dosage")
-                        .IsRequired()
-                        .HasMaxLength(50)
-                        .HasColumnType("character varying(50)");
+                    b.Property<decimal>("DosageAmount")
+                        .HasPrecision(10, 3)
+                        .HasColumnType("numeric(10,3)");
+
+                    b.Property<short>("DosageUnit")
+                        .HasColumnType("smallint");
 
                     b.Property<bool>("IsActive")
                         .HasColumnType("boolean");
@@ -153,7 +167,11 @@ namespace RecuerdaMed.Api.Migrations
 
                     b.HasIndex("DeviceId");
 
-                    b.ToTable("medications", (string)null);
+                    b.ToTable("medications", (string)null, t =>
+                        {
+                            t.HasCheckConstraint("CK_medications_DosageAmount_positive", "\"DosageAmount\" > 0");
+                            t.HasCheckConstraint("CK_medications_DosageUnit_valid", "\"DosageUnit\" IN (0, 1)");
+                        });
                 });
 
             modelBuilder.Entity("RecuerdaMed.Api.Domain.DoseEvent", b =>

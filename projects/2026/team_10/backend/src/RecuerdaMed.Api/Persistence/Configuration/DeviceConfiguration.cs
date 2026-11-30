@@ -18,6 +18,8 @@ public class DeviceConfiguration : IEntityTypeConfiguration<Device>
         builder.Property(d => d.TimeZoneId).HasMaxLength(64).IsRequired()
             .HasDefaultValue(DefaultTimeZoneId);
         builder.Property(d => d.CreatedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(d => d.BluetoothSpeakerAddress).HasMaxLength(17);
+        builder.Property(d => d.BluetoothSpeakerName).HasMaxLength(100);
 
         builder.HasIndex(d => d.ApiKey).IsUnique();
     }

@@ -13,6 +13,7 @@ public class DoseScheduleConfiguration : IEntityTypeConfiguration<DoseSchedule>
 
         builder.Property(s => s.LocalTime);
         builder.Property(s => s.DaysOfWeek).HasConversion<byte>();
+        builder.Property(s => s.Message).HasMaxLength(300);
 
         builder.HasOne(s => s.Medication)
             .WithMany(m => m.Schedules)

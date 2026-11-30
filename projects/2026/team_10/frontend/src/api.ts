@@ -1,6 +1,6 @@
-import type { AdherenceSummary, Device, DeviceState, DoseEvent, Medication } from "./types";
+import type { AdherenceSummary, BluetoothState, Device, DeviceState, DoseEvent, DoseUnit, Medication } from "./types";
 
-export const API_BASE = "http://localhost:8080";
+export const API_BASE = "";
 
 async function getJson<T>(url: string, headers?: Record<string, string>): Promise<T> {
   const res = await fetch(url, { headers });
@@ -10,6 +10,24 @@ async function getJson<T>(url: string, headers?: Record<string, string>): Promis
 
 export function fetchDevices(): Promise<Device[]> {
   return getJson<Device[]>(`${API_BASE}/api/devices/`);
+}
+
+export function fetchBluetoothState(deviceId: string): Promise<BluetoothState> {
+  return getJson<BluetoothState>(`${API_BASE}/api/devices/${encodeURIComponent(deviceId)}/bluetooth/`);
+}
+
+export async function scanBluetooth(deviceId: string): Promise<void> {
+  const response = await fetch(`${API_BASE}/api/devices/${encodeURIComponent(deviceId)}/bluetooth/scan`, { method: "POST" });
+  if (!response.ok) throw new Error(`No se pudo iniciar la búsqueda: HTTP ${response.status}`);
+}
+
+export async function selectBluetoothSpeaker(deviceId: string, address: string | null, name: string | null): Promise<void> {
+  const response = await fetch(`${API_BASE}/api/devices/${encodeURIComponent(deviceId)}/bluetooth/speaker`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ address, name }),
+  });
+  if (!response.ok) throw new Error(`No se pudo guardar el parlante: HTTP ${response.status}`);
 }
 
 export function fetchDeviceState(deviceId: string): Promise<DeviceState> {
@@ -51,8 +69,9 @@ export async function deleteMedication(medicationId: string): Promise<void> {
 export interface MedicationInput {
   deviceId: string;
   name: string;
-  dosage: string;
-  schedules: { localTime: string; daysOfWeek: number }[];
+  dosageAmount: number;
+  dosageUnit: DoseUnit;
+  schedules: { localTime: string; daysOfWeek: number; message: string | null }[];
 }
 
 export async function createMedication(input: MedicationInput): Promise<Medication> {
@@ -62,7 +81,8 @@ export async function createMedication(input: MedicationInput): Promise<Medicati
     body: JSON.stringify({
       deviceId: input.deviceId,
       name: input.name,
-      dosage: input.dosage,
+      dosageAmount: input.dosageAmount,
+      dosageUnit: input.dosageUnit,
       isActive: true,
       schedules: input.schedules.map((schedule) => ({ ...schedule, isActive: true })),
     }),
@@ -77,12 +97,12 @@ export function fetchMedication(medicationId: string): Promise<Medication> {
 
 export async function updateMedication(
   medicationId: string,
-  input: { name: string; dosage: string },
+  input: { name: string; dosageAmount: number; dosageUnit: DoseUnit },
 ): Promise<void> {
   const res = await fetch(`${API_BASE}/api/medications/${encodeURIComponent(medicationId)}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: input.name, dosage: input.dosage }),
+    body: JSON.stringify(input),
   });
   if (!res.ok) throw new Error(`PUT /api/medications/ returned ${res.status}`);
 }
@@ -92,11 +112,12 @@ export interface ScheduleUpdate {
   id?: string;
   localTime: string;
   daysOfWeek: number;
+  message: string | null;
 }
 
 async function postSchedule(
   medicationId: string,
-  schedule: { localTime: string; daysOfWeek: number },
+  schedule: { localTime: string; daysOfWeek: number; message: string | null },
 ): Promise<void> {
   const res = await fetch(
     `${API_BASE}/api/medications/${encodeURIComponent(medicationId)}/schedules`,
@@ -112,7 +133,7 @@ async function postSchedule(
 async function putSchedule(
   medicationId: string,
   scheduleId: string,
-  schedule: { localTime: string; daysOfWeek: number },
+  schedule: { localTime: string; daysOfWeek: number; message: string | null },
 ): Promise<void> {
   const res = await fetch(
     `${API_BASE}/api/medications/${encodeURIComponent(medicationId)}/schedules/${encodeURIComponent(scheduleId)}`,
@@ -134,14 +155,14 @@ async function deleteSchedule(medicationId: string, scheduleId: string): Promise
 }
 
 /**
- * Persists a medication edit: updates name/dosage and syncs the schedule list
+ * Persists a medication edit: updates name/dose and syncs the schedule list
  * against the current backend state (creates new, updates kept, removes deleted).
  */
 export async function syncMedication(
   medicationId: string,
-  input: { name: string; dosage: string; schedules: ScheduleUpdate[] },
+  input: { name: string; dosageAmount: number; dosageUnit: DoseUnit; schedules: ScheduleUpdate[] },
 ): Promise<void> {
-  await updateMedication(medicationId, { name: input.name, dosage: input.dosage });
+  await updateMedication(medicationId, { name: input.name, dosageAmount: input.dosageAmount, dosageUnit: input.dosageUnit });
 
   const current = await fetchMedication(medicationId);
   const currentIds = current.schedules.map((schedule) => schedule.id);
@@ -158,11 +179,13 @@ export async function syncMedication(
       await putSchedule(medicationId, schedule.id, {
         localTime: schedule.localTime,
         daysOfWeek: schedule.daysOfWeek,
+        message: schedule.message,
       });
     } else {
       await postSchedule(medicationId, {
         localTime: schedule.localTime,
         daysOfWeek: schedule.daysOfWeek,
+        message: schedule.message,
       });
     }
   }

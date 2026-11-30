@@ -50,12 +50,14 @@ public sealed class MqttService : BackgroundService
 {
     private const string TopicPrefix = "recuerdamed";
     private const string DeviceEventsTopicFilter = "recuerdamed/+/events";
+    private const string BluetoothReportTopicFilter = "recuerdamed/+/bluetooth/report";
 
     internal static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IOptions<MqttOptions> _options;
     private readonly StateChangeSignal _signal;
+    private readonly BluetoothStatusService _bluetoothStatus;
     private readonly ILogger<MqttService> _logger;
     private IMqttClient? _client;
 
@@ -63,11 +65,13 @@ public sealed class MqttService : BackgroundService
         IServiceScopeFactory scopeFactory,
         IOptions<MqttOptions> options,
         StateChangeSignal signal,
+        BluetoothStatusService bluetoothStatus,
         ILogger<MqttService> logger)
     {
         _scopeFactory = scopeFactory;
         _options = options;
         _signal = signal;
+        _bluetoothStatus = bluetoothStatus;
         _logger = logger;
     }
 
@@ -86,6 +90,7 @@ public sealed class MqttService : BackgroundService
                 {
                     await ConnectAndSubscribeAsync(stoppingToken);
                     await PublishAllDeviceStatesAsync(stoppingToken);
+                    await PublishAllBluetoothConfigurationsAsync(stoppingToken);
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -143,6 +148,7 @@ public sealed class MqttService : BackgroundService
         await _client!.ConnectAsync(mqttOptions, ct);
         await _client.SubscribeAsync(new MqttClientSubscribeOptionsBuilder()
             .WithTopicFilter(DeviceEventsTopicFilter, MqttQualityOfServiceLevel.AtLeastOnce)
+            .WithTopicFilter(BluetoothReportTopicFilter, MqttQualityOfServiceLevel.AtLeastOnce)
             .Build(), ct);
 
         _logger.LogInformation("Connected to MQTT broker {Broker}:{Port} (client {ClientId})",
@@ -160,6 +166,25 @@ public sealed class MqttService : BackgroundService
     private async Task OnApplicationMessageReceivedAsync(MqttApplicationMessageReceivedEventArgs e)
     {
         var segments = e.ApplicationMessage.Topic.Split('/');
+        if (segments.Length == 4
+            && segments[0] == TopicPrefix
+            && segments[2] == "bluetooth"
+            && segments[3] == "report"
+            && Guid.TryParse(segments[1], out var reportDeviceId))
+        {
+            try
+            {
+                var report = JsonSerializer.Deserialize<BluetoothReport>(e.ApplicationMessage.PayloadSegment, JsonOptions);
+                if (report is not null)
+                    _bluetoothStatus.Apply(reportDeviceId, report);
+            }
+            catch (JsonException ex)
+            {
+                _logger.LogWarning(ex, "Ignoring malformed Bluetooth report for device {DeviceId}", reportDeviceId);
+            }
+            return;
+        }
+
         if (segments.Length != 3
             || !string.Equals(segments[0], TopicPrefix, StringComparison.Ordinal)
             || !string.Equals(segments[2], "events", StringComparison.Ordinal)
@@ -232,6 +257,51 @@ public sealed class MqttService : BackgroundService
             _logger.LogWarning(ex, "Failed to publish state for device {DeviceId}", deviceId);
             return false;
         }
+    }
+
+    public Task<bool> PublishBluetoothScanAsync(Guid deviceId, CancellationToken ct = default)
+        => PublishBluetoothMessageAsync(deviceId, "scan", "{\"action\":\"scan\"}", false, ct);
+
+    public Task<bool> PublishBluetoothConfigurationAsync(Device device, CancellationToken ct = default)
+    {
+        var payload = JsonSerializer.Serialize(new
+        {
+            address = device.BluetoothSpeakerAddress,
+            name = device.BluetoothSpeakerName
+        }, JsonOptions);
+        return PublishBluetoothMessageAsync(device.Id, "config", payload, true, ct);
+    }
+
+    private async Task<bool> PublishBluetoothMessageAsync(Guid deviceId, string suffix, string payload, bool retained, CancellationToken ct)
+    {
+        if (_client is null || !_client.IsConnected)
+            return false;
+
+        var builder = new MqttApplicationMessageBuilder()
+            .WithTopic($"{TopicPrefix}/{deviceId}/bluetooth/{suffix}")
+            .WithPayload(payload)
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce);
+        if (retained) builder.WithRetainFlag();
+
+        try
+        {
+            await _client.PublishAsync(builder.Build(), ct);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to publish Bluetooth {Suffix} for device {DeviceId}", suffix, deviceId);
+            return false;
+        }
+    }
+
+    private async Task PublishAllBluetoothConfigurationsAsync(CancellationToken ct)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var devices = await db.Devices.AsNoTracking().Where(d => d.IsActive).ToListAsync(ct);
+        foreach (var device in devices)
+            await PublishBluetoothConfigurationAsync(device, ct);
     }
 
     private async Task PublishAllDeviceStatesAsync(CancellationToken ct)
