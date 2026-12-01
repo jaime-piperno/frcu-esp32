@@ -118,3 +118,49 @@ docker-compose.yml, .env.example   Stack: API + PostgreSQL + Mosquitto
   - OLED/LCD display showing the medication name and dose time.
   - Bluetooth speaker for distributed audible alerts.
   - NFC/RFID reader (e.g. RC522) to confirm intake by scanning the medication package.
+
+## 🔄 Stage 2 – Improvement
+
+- **Team number:** 2
+- **Members:**
+  - Caire Federico
+  - Cardozo Gabriel
+  - Hanza Garcia Matías Emanuel
+  - Retamar Schumacher Jeremías
+  - Rojas Tobías Uriel
+
+### 🚀 Improvement Description
+
+- **What was improved:** The original RecuerdaMed Stage 1 project was brought into this repository and extended with several improvements. On the device side, a 16x2 I2C LCD display was added to show the active medication name and dosage during an alert, and a confirmation message after the dose is taken. The system also gained Bluetooth A2DP speaker support: the ESP32 can scan, connect to, and persist a selected speaker, while the backend generates Spanish TTS alarm audio locally with Piper (`es_AR-daniela-high`) and serves it over HTTP for playback; if no speaker is connected, the buzzer remains as fallback. The medication model was also improved to support structured dosage units (`g/mg` or `pastillas`) and optional per-schedule alarm messages.
+- **Why:** Stage 1 had limited local feedback (only LED/buzzer), no spoken alarm, and medication dosage/message data was less structured. The improvements make alerts clearer for the patient, add an alternative audible output through a Bluetooth speaker, and make alarm content more informative and configurable.
+
+### 🔩 Component Changes
+
+| Change | Component | Quantity | Notes |
+| --- | --- | --- | --- |
+| Added | LCD 16x2 I2C display | 1 | PCF8574 backpack, address `0x27` (fallback `0x3F`). SDA = GPIO 4, SCL = GPIO 22. Shows medication/dosage on alert and confirmation feedback. |
+| Added (external) | Bluetooth A2DP speaker | 1 | Not wired to the breadboard. Selected from the dashboard; ESP32 connects as A2DP source. Requires an ESP32 with Bluetooth Classic (e.g. ESP-WROOM-32). |
+
+*(Firmware, backend, frontend, and Docker configuration were also modified; no Stage 1 components were removed.)*
+
+### 🛠️ Updated Usage Instructions
+
+1. **New library:** install **LiquidCrystal I2C** by *Martin Kubovčík* and *Frank de Brabander* in the Arduino IDE, in addition to PubSubClient and ArduinoJson v7.
+2. **LCD wiring:** connect the 16x2 I2C display using `SDA = GPIO 4`, `SCL = GPIO 22`, VCC to 3.3V/5V as supported by your module, and GND to GND. If the display does not show text, try I2C address `0x3F`.
+3. **Bluetooth speaker (optional):** use an ESP32 with Bluetooth Classic. Start the stack with `docker compose up --build -d`; the API image downloads the Piper Argentine voice model on first build (~114 MB). Open the dashboard, go to **Parlante Bluetooth**, put the speaker in pairing mode, scan, and select it. The selected speaker is persisted and the ESP32 reconnects after reboot.
+4. **Alarm audio:** when an alert arrives, the backend generates Spanish TTS with medication name, amount, unit, and optional schedule message. The ESP32 downloads and plays it on the connected A2DP speaker; otherwise it falls back to the buzzer.
+5. **Medication data:** when creating/editing a medication in **Inventario**, set the numeric dose amount and unit (**g/mg** or **pastillas**), and optionally add a per-schedule message (up to 300 characters).
+
+For the base WiFi/MQTT setup, wiring, upload, and Docker startup, follow the Stage 1 instructions above.
+
+### 🧪 Updated Simulation
+
+- Wokwi project link: _not available_
+- Diagram/export files: [`firmware/diagram.json`](firmware/diagram.json), [`firmware/wokwi.toml`](firmware/wokwi.toml), [`firmware/libraries.txt`](firmware/libraries.txt)
+- The Wokwi diagram was updated to include the I2C LCD and the physical pin mapping used by the firmware. As in Stage 1, it remains a simplified approximation where the Wokwi library does not match the exact physical modules.
+- For end-to-end validation without physical ESP32 hardware, use `node scripts/probar-sin-esp32.mjs` or `node scripts/probar-bluetooth-sin-esp32.mjs`.
+
+### 📝 Additional Notes
+
+- **Challenges faced / technical decisions made:** the LCD feedback was integrated into the existing non-blocking FSM so display updates do not interfere with MQTT, button debounce, or melody timing. Bluetooth audio was kept optional: speaker state is reported by the ESP32, and alarm playback falls back to the buzzer when A2DP is unavailable. Voice generation runs locally in the API container with Piper to avoid external dependencies during alarms.
+- **Remaining limitations:** Bluetooth audio depends on compatible A2DP hardware and connection quality; BLE-only speakers are not supported. The system still depends on WiFi/backend availability, and the dashboard remains basic. NFC/RFID confirmation is still a possible future improvement.

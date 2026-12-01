@@ -21,9 +21,11 @@ builder.Services.Configure<MqttOptions>(builder.Configuration.GetSection(MqttOpt
 
 builder.Services.AddSingleton<IClock>(SystemClock.Instance);
 builder.Services.AddScoped<AlertStateService>();
+builder.Services.AddSingleton<SpeechSynthesisService>();
 builder.Services.AddScoped<DeviceAuthService>();
 builder.Services.AddSingleton<AdherenceNotifier>();
 builder.Services.AddSingleton<StateChangeSignal>();
+builder.Services.AddSingleton<BluetoothStatusService>();
 builder.Services.AddSingleton<MqttService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<MqttService>());
 builder.Services.AddSingleton<StatePublisherService>();
@@ -83,6 +85,8 @@ app.MapMedicationEndpoints();
 app.MapEventEndpoints();
 app.MapAdherenceEndpoints();
 app.MapDashboardEndpoints();
+app.MapBluetoothEndpoints();
+app.MapSpeechEndpoints();
 
 if (app.Environment.IsDevelopment() || app.Environment.IsEnvironment("Testing"))
 {
@@ -109,7 +113,7 @@ static async Task SeedDevelopmentDataAsync(IServiceProvider services)
     var apiKey = DeviceAuthService.GenerateApiKey();
     var device = new Device
     {
-        Id = Guid.NewGuid(),
+        Id = Guid.Parse("e4a3d7ac-d839-40dc-890b-0fa47284511f"),
         Name = "ESP32-01",
         ApiKey = apiKey,
         CreatedAtUtc = DateTime.UtcNow
@@ -123,8 +127,9 @@ static async Task SeedDevelopmentDataAsync(IServiceProvider services)
     {
         Id = Guid.NewGuid(),
         DeviceId = device.Id,
-        Name = "Losartan 50mg",
-        Dosage = "50mg",
+        Name = "Losartan",
+        DosageAmount = 50,
+        DosageUnit = DoseUnit.Milligrams,
         Schedules =
         [
             new DoseSchedule { Id = Guid.NewGuid(), LocalTime = new TimeOnly(8, 0), DaysOfWeek = allDays },

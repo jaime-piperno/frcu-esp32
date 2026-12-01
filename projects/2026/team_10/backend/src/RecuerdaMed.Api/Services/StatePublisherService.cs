@@ -58,11 +58,37 @@ public sealed class StatePublisherService : BackgroundService
             try
             {
                 var delay = await ComputeNextWakeDelayAsync(stoppingToken);
-                await Task.WhenAny(Task.Delay(delay, stoppingToken), _signal.WaitAsync(stoppingToken));
+                await WaitForDelayOrSignalAsync(delay, stoppingToken);
             }
             catch (OperationCanceledException)
             {
                 break;
+            }
+        }
+    }
+
+    private async Task WaitForDelayOrSignalAsync(TimeSpan delay, CancellationToken stoppingToken)
+    {
+        // Cancel the losing wait on every tick. Otherwise orphaned signal waiters
+        // can consume later notifications before the current tick sees them.
+        using var wakeToken = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var delayTask = Task.Delay(delay, wakeToken.Token);
+        var signalTask = _signal.WaitAsync(wakeToken.Token);
+
+        try
+        {
+            await Task.WhenAny(delayTask, signalTask);
+        }
+        finally
+        {
+            wakeToken.Cancel();
+            try
+            {
+                await Task.WhenAll(delayTask, signalTask);
+            }
+            catch (OperationCanceledException) when (wakeToken.IsCancellationRequested)
+            {
+                // Expected for whichever wait lost the race.
             }
         }
     }
@@ -131,21 +157,42 @@ public sealed class StatePublisherService : BackgroundService
 
         foreach (var deviceId in deviceIds)
         {
-            var state = await alertState.UpdateAndGetStateAsync(deviceId, ct);
-            var payload = JsonSerializer.Serialize(state, MqttService.JsonOptions);
+            try
+            {
+                var state = await alertState.UpdateAndGetStateAsync(deviceId, ct);
+                // UtcNow changes on every recomputation. Compare only fields that
+                // affect the device or dashboard so unchanged states are not
+                // republished as a stream of redundant MQTT messages.
+                var payload = JsonSerializer.Serialize(new
+                {
+                    state.TimeZoneId,
+                    state.Alerts,
+                    state.NextDoses,
+                    state.Snoozed,
+                    state.Missed
+                }, MqttService.JsonOptions);
 
-            // Publish only when the computed state changed since the last tick.
-            if (_lastPublished.TryGetValue(deviceId, out var previous) && previous == payload)
-                continue;
+                // Publish only when the computed state changed since the last tick.
+                if (_lastPublished.TryGetValue(deviceId, out var previous) && previous == payload)
+                    continue;
 
-            var sent = await _mqtt.PublishStateAsync(deviceId, state, ct);
-            if (!sent)
-                continue;
+                var sent = await _mqtt.PublishStateAsync(deviceId, state, ct);
+                if (!sent)
+                    continue;
 
-            _lastPublished[deviceId] = payload;
-            await _notifier.NotifyStateAsync(deviceId, state, ct);
-            _logger.LogInformation("Published changed state for device {DeviceId} ({Alerts} alerts, {Snoozed}, {Missed})",
-                deviceId, state.Alerts.Count, state.Snoozed, state.Missed);
+                _lastPublished[deviceId] = payload;
+                await _notifier.NotifyStateAsync(deviceId, state, ct);
+                _logger.LogInformation("Published changed state for device {DeviceId} ({Alerts} alerts, {Snoozed}, {Missed})",
+                    deviceId, state.Alerts.Count, state.Snoozed, state.Missed);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to publish state for device {DeviceId}; retrying on the next tick", deviceId);
+            }
         }
     }
 }

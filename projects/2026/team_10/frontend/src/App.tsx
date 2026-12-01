@@ -7,6 +7,7 @@ import { Header } from "./components/Header";
 import { HeroStatusCard } from "./components/HeroStatusCard";
 import { LineaDeHoy } from "./components/LineaDeHoy";
 import { Inventario } from "./components/Inventario";
+import { BluetoothPanel } from "./components/BluetoothPanel";
 import { Bitacora } from "./components/Bitacora";
 import { ToastViewport } from "./components/ToastViewport";
 import { pushToast } from "./toast";
@@ -16,7 +17,9 @@ export default function App() {
 
   const [devices, setDevices] = useState<Device[]>([]);
   const [devicesError, setDevicesError] = useState("");
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(
+    new URLSearchParams(window.location.search).get("device"),
+  );
 
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("connecting");
 
@@ -43,13 +46,37 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchDevices()
-      .then((list) => {
-        setDevices(list);
-        setSelectedDeviceId((current) => current ?? list[0]?.id ?? null);
-      })
-      .catch((err) => setDevicesError(err instanceof Error ? err.message : String(err)));
+    let active = true;
+    const refreshDevices = () => {
+      fetchDevices()
+        .then((list) => {
+          if (!active) return;
+          setDevices(list);
+          setDevicesError("");
+          setSelectedDeviceId((current) => list.some((device) => device.id === current) ? current : list[0]?.id ?? null);
+        })
+        .catch((err) => {
+          if (active) setDevicesError(err instanceof Error ? err.message : String(err));
+        });
+    };
+    refreshDevices();
+    const interval = window.setInterval(refreshDevices, 3000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
   }, []);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (selectedDeviceId) url.searchParams.set("device", selectedDeviceId);
+    else url.searchParams.delete("device");
+    window.history.replaceState(null, "", url);
+    setState(null);
+    setMedications([]);
+    setEvents([]);
+    setAdherence(null);
+  }, [selectedDeviceId]);
 
   const loadState = useCallback(async () => {
     if (!selectedDeviceId) return;
@@ -146,6 +173,20 @@ export default function App() {
 
       <div className="mx-auto max-w-6xl px-4 sm:px-6 py-6">
         <div className="space-y-4">
+          {devices.length > 0 && (
+            <label className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-700">
+              Dispositivo
+              <select
+                value={selectedDeviceId ?? ""}
+                onChange={(event) => setSelectedDeviceId(event.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+              >
+                {devices.map((device) => (
+                  <option key={device.id} value={device.id}>{device.name}</option>
+                ))}
+              </select>
+            </label>
+          )}
           {activeTab === "today" && (
             <>
               {devicesError && (
@@ -188,6 +229,9 @@ export default function App() {
               deviceId={selectedDeviceId ?? ""}
               onRefresh={() => void loadMedications()}
             />
+          )}
+          {activeTab === "bluetooth" && selectedDeviceId && (
+            <BluetoothPanel deviceId={selectedDeviceId} />
           )}
           {activeTab === "log" && (
             <Bitacora events={events} medications={medications} timeZoneId={timeZoneId} />

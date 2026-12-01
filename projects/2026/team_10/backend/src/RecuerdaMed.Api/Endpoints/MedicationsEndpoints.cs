@@ -6,16 +6,16 @@ using RecuerdaMed.Api.Services;
 namespace RecuerdaMed.Api.Endpoints;
 
 public sealed record MedicationRequest(
-    Guid DeviceId, string Name, string Dosage, bool IsActive, List<ScheduleRequest> Schedules);
+    Guid DeviceId, string Name, decimal DosageAmount, DoseUnit DosageUnit, bool IsActive, List<ScheduleRequest> Schedules);
 
-public sealed record ScheduleRequest(TimeOnly LocalTime, DayOfWeekFlags DaysOfWeek, bool IsActive);
+public sealed record ScheduleRequest(TimeOnly LocalTime, DayOfWeekFlags DaysOfWeek, bool IsActive, string? Message);
 
-public sealed record UpdateMedicationRequest(string? Name, string? Dosage, bool? IsActive);
+public sealed record UpdateMedicationRequest(string? Name, decimal? DosageAmount, DoseUnit? DosageUnit, bool? IsActive);
 
 public sealed record MedicationResponse(
-    Guid Id, string Name, string Dosage, bool IsActive, IReadOnlyList<ScheduleResponse> Schedules);
+    Guid Id, string Name, decimal DosageAmount, DoseUnit DosageUnit, bool IsActive, IReadOnlyList<ScheduleResponse> Schedules);
 
-public sealed record ScheduleResponse(Guid Id, TimeOnly LocalTime, DayOfWeekFlags DaysOfWeek, bool IsActive);
+public sealed record ScheduleResponse(Guid Id, TimeOnly LocalTime, DayOfWeekFlags DaysOfWeek, bool IsActive, string? Message);
 
 public static class MedicationsEndpoints
 {
@@ -46,11 +46,11 @@ public static class MedicationsEndpoints
         var medications = await query
             .OrderBy(m => m.Name)
             .Select(m => new MedicationResponse(
-                m.Id, m.Name, m.Dosage, m.IsActive,
+                m.Id, m.Name, m.DosageAmount, m.DosageUnit, m.IsActive,
                 m.Schedules
                     .Where(s => s.IsActive)
                     .OrderBy(s => s.LocalTime)
-                    .Select(s => new ScheduleResponse(s.Id, s.LocalTime, s.DaysOfWeek, s.IsActive))
+                    .Select(s => new ScheduleResponse(s.Id, s.LocalTime, s.DaysOfWeek, s.IsActive, s.Message))
                     .ToList()))
             .ToListAsync(ct);
 
@@ -74,13 +74,15 @@ public static class MedicationsEndpoints
             Id = Guid.NewGuid(),
             DeviceId = request.DeviceId,
             Name = request.Name.Trim(),
-            Dosage = request.Dosage.Trim(),
+            DosageAmount = request.DosageAmount,
+            DosageUnit = request.DosageUnit,
             IsActive = request.IsActive,
             Schedules = request.Schedules.Select(s => new DoseSchedule
             {
                 Id = Guid.NewGuid(),
                 LocalTime = s.LocalTime,
                 DaysOfWeek = s.DaysOfWeek,
+                Message = NormalizeMessage(s.Message),
                 IsActive = s.IsActive
             }).ToList()
         };
@@ -107,8 +109,10 @@ public static class MedicationsEndpoints
         var errors = new Dictionary<string, string[]>();
         if (request.Name is not null && string.IsNullOrWhiteSpace(request.Name))
             errors["name"] = ["Name cannot be empty."];
-        if (request.Dosage is not null && string.IsNullOrWhiteSpace(request.Dosage))
-            errors["dosage"] = ["Dosage cannot be empty."];
+        if (request.DosageAmount.HasValue && !ValidDosageAmount(request.DosageAmount.Value))
+            errors["dosageAmount"] = ["Dose must be greater than zero, at most 9999999.999, with up to three decimals."];
+        if (request.DosageUnit.HasValue && !Enum.IsDefined(request.DosageUnit.Value))
+            errors["dosageUnit"] = ["Dose unit must be Milligrams or Tablets."];
 
         if (errors.Count > 0)
             return Results.ValidationProblem(errors);
@@ -119,8 +123,10 @@ public static class MedicationsEndpoints
 
         if (request.Name is not null)
             medication.Name = request.Name.Trim();
-        if (request.Dosage is not null)
-            medication.Dosage = request.Dosage.Trim();
+        if (request.DosageAmount.HasValue)
+            medication.DosageAmount = request.DosageAmount.Value;
+        if (request.DosageUnit.HasValue)
+            medication.DosageUnit = request.DosageUnit.Value;
         if (request.IsActive.HasValue)
             medication.IsActive = request.IsActive.Value;
 
@@ -155,9 +161,9 @@ public static class MedicationsEndpoints
             return Results.NotFound();
 
         var schedules = await db.DoseSchedules.AsNoTracking()
-            .Where(s => s.MedicationId == id)
+            .Where(s => s.MedicationId == id && s.IsActive)
             .OrderBy(s => s.LocalTime)
-            .Select(s => new ScheduleResponse(s.Id, s.LocalTime, s.DaysOfWeek, s.IsActive))
+            .Select(s => new ScheduleResponse(s.Id, s.LocalTime, s.DaysOfWeek, s.IsActive, s.Message))
             .ToListAsync(ct);
 
         return Results.Ok(schedules);
@@ -166,13 +172,8 @@ public static class MedicationsEndpoints
     private static async Task<IResult> AddScheduleAsync(
         Guid id, ScheduleRequest request, AppDbContext db, StateChangeSignal signal, CancellationToken ct)
     {
-        if (request.DaysOfWeek == DayOfWeekFlags.None)
-        {
-            return Results.ValidationProblem(new Dictionary<string, string[]>
-            {
-                ["daysOfWeek"] = ["At least one day of week must be selected."]
-            });
-        }
+        var errors = ValidateSchedule(request);
+        if (errors.Count > 0) return Results.ValidationProblem(errors);
 
         var medication = await db.Medications.FirstOrDefaultAsync(m => m.Id == id && m.IsActive, ct);
         if (medication is null)
@@ -184,6 +185,7 @@ public static class MedicationsEndpoints
             MedicationId = id,
             LocalTime = request.LocalTime,
             DaysOfWeek = request.DaysOfWeek,
+            Message = NormalizeMessage(request.Message),
             IsActive = request.IsActive
         };
 
@@ -194,19 +196,14 @@ public static class MedicationsEndpoints
         signal.Notify();
 
         return Results.Created($"/api/medications/{id}/schedules/{schedule.Id}",
-            new ScheduleResponse(schedule.Id, schedule.LocalTime, schedule.DaysOfWeek, schedule.IsActive));
+            new ScheduleResponse(schedule.Id, schedule.LocalTime, schedule.DaysOfWeek, schedule.IsActive, schedule.Message));
     }
 
     private static async Task<IResult> UpdateScheduleAsync(
         Guid id, Guid scheduleId, ScheduleRequest request, AppDbContext db, StateChangeSignal signal, CancellationToken ct)
     {
-        if (request.DaysOfWeek == DayOfWeekFlags.None)
-        {
-            return Results.ValidationProblem(new Dictionary<string, string[]>
-            {
-                ["daysOfWeek"] = ["At least one day of week must be selected."]
-            });
-        }
+        var errors = ValidateSchedule(request);
+        if (errors.Count > 0) return Results.ValidationProblem(errors);
 
         var schedule = await db.DoseSchedules
             .FirstOrDefaultAsync(s => s.Id == scheduleId && s.MedicationId == id, ct);
@@ -215,6 +212,7 @@ public static class MedicationsEndpoints
 
         schedule.LocalTime = request.LocalTime;
         schedule.DaysOfWeek = request.DaysOfWeek;
+        schedule.Message = NormalizeMessage(request.Message);
         schedule.IsActive = request.IsActive;
 
         await db.SaveChangesAsync(ct);
@@ -246,10 +244,10 @@ public static class MedicationsEndpoints
         => await db.Medications.AsNoTracking()
             .Where(m => m.Id == id)
             .Select(m => new MedicationResponse(
-                m.Id, m.Name, m.Dosage, m.IsActive,
+                m.Id, m.Name, m.DosageAmount, m.DosageUnit, m.IsActive,
                 m.Schedules
                     .OrderBy(s => s.LocalTime)
-                    .Select(s => new ScheduleResponse(s.Id, s.LocalTime, s.DaysOfWeek, s.IsActive))
+                    .Select(s => new ScheduleResponse(s.Id, s.LocalTime, s.DaysOfWeek, s.IsActive, s.Message))
                     .ToList()))
             .FirstOrDefaultAsync(ct);
 
@@ -261,8 +259,10 @@ public static class MedicationsEndpoints
             errors["deviceId"] = ["DeviceId is required."];
         if (string.IsNullOrWhiteSpace(request.Name))
             errors["name"] = ["Name is required."];
-        if (string.IsNullOrWhiteSpace(request.Dosage))
-            errors["dosage"] = ["Dosage is required."];
+        if (!ValidDosageAmount(request.DosageAmount))
+            errors["dosageAmount"] = ["Dose must be greater than zero, at most 9999999.999, with up to three decimals."];
+        if (!Enum.IsDefined(request.DosageUnit))
+            errors["dosageUnit"] = ["Dose unit must be Milligrams or Tablets."];
 
         if (request.Schedules is null || request.Schedules.Count == 0)
         {
@@ -272,11 +272,27 @@ public static class MedicationsEndpoints
         {
             for (var i = 0; i < request.Schedules.Count; i++)
             {
-                if (request.Schedules[i].DaysOfWeek == DayOfWeekFlags.None)
-                    errors[$"schedules[{i}].daysOfWeek"] = ["At least one day of week must be selected."];
+                foreach (var error in ValidateSchedule(request.Schedules[i]))
+                    errors[$"schedules[{i}].{error.Key}"] = error.Value;
             }
         }
 
+        return errors;
+    }
+
+    private static bool ValidDosageAmount(decimal amount)
+        => amount > 0 && amount <= 9_999_999.999m && decimal.Round(amount, 3) == amount;
+
+    private static string? NormalizeMessage(string? message)
+        => string.IsNullOrWhiteSpace(message) ? null : message.Trim();
+
+    private static Dictionary<string, string[]> ValidateSchedule(ScheduleRequest request)
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (request.DaysOfWeek == DayOfWeekFlags.None)
+            errors["daysOfWeek"] = ["At least one day of week must be selected."];
+        if (NormalizeMessage(request.Message)?.Length > 300)
+            errors["message"] = ["Message cannot exceed 300 characters."];
         return errors;
     }
 }

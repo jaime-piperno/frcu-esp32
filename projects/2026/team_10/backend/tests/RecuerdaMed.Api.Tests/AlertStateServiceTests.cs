@@ -49,7 +49,8 @@ public sealed class AlertStateServiceTests
             Id = Guid.NewGuid(),
             DeviceId = device.Id,
             Name = "Losartan",
-            Dosage = "50mg",
+            DosageAmount = 50,
+            DosageUnit = DoseUnit.Milligrams,
             Schedules = schedules
                 .Select(s => new DoseSchedule { Id = Guid.NewGuid(), LocalTime = s.LocalTime, DaysOfWeek = s.Days })
                 .ToList()
@@ -73,6 +74,9 @@ public sealed class AlertStateServiceTests
         var now = LocalToUtc(Thursday, new TimeOnly(8, 0));
         var (db, service, _) = CreateHarness(now);
         var (deviceId, medicationId) = await SeedMedicationAsync(db, (new TimeOnly(8, 0), AllDays));
+        var schedule = await db.DoseSchedules.SingleAsync(s => s.MedicationId == medicationId);
+        schedule.Message = "Mario, acordate que son las pastillas amarillas";
+        await db.SaveChangesAsync();
 
         // Mark yesterday's slot as taken so the harness starts without a historical missed.
         await service.RecordEventAsync(deviceId, DoseEventType.Taken, medicationId,
@@ -82,6 +86,10 @@ public sealed class AlertStateServiceTests
 
         Assert.Contains(state.Alerts, a => a.MedicationId == medicationId);
         Assert.Equal(1, state.Alerts.Count);
+        Assert.Equal(50m, state.Alerts[0].DosageAmount);
+        Assert.Equal(schedule.Id, state.Alerts[0].ScheduleId);
+        Assert.Equal(DoseUnit.Milligrams, state.Alerts[0].DosageUnit);
+        Assert.Equal("Mario, acordate que son las pastillas amarillas", state.Alerts[0].Message);
         Assert.False(state.Snoozed);
         Assert.False(state.Missed);
     }

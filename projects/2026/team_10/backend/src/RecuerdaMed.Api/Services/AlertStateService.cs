@@ -119,7 +119,11 @@ public sealed class AlertStateService
             if (snoozeActive)
                 anySnoozed = true;
             else
-                alerts.Add(new AlertInfo(slot.MedicationId, slot.MedicationName, slot.MedicationDosage));
+                alerts.Add(new AlertInfo(slot.MedicationId, slot.ScheduleId, slot.MedicationName,
+                    slot.DosageAmount, slot.DosageUnit, slot.Message)
+                {
+                    ScheduledUtc = slot.ScheduledUtc
+                });
         }
 
         if (missedToAdd.Count > 0)
@@ -346,7 +350,8 @@ public sealed class AlertStateService
                         continue;
 
                     var scheduledUtc = timeZone.AtLeniently(ToLocalDateTime(localDate, schedule.LocalTime)).ToDateTimeUtc();
-                    slots.Add(new Slot(medication.Id, scheduledUtc, medication.Name, medication.Dosage));
+                    slots.Add(new Slot(medication.Id, schedule.Id, scheduledUtc, medication.Name,
+                        medication.DosageAmount, medication.DosageUnit, schedule.Message));
                 }
             }
         }
@@ -401,5 +406,6 @@ public sealed class AlertStateService
         _ => DayOfWeekFlags.None
     };
 
-    private sealed record Slot(Guid MedicationId, DateTime ScheduledUtc, string MedicationName, string MedicationDosage);
+    private sealed record Slot(Guid MedicationId, Guid ScheduleId, DateTime ScheduledUtc, string MedicationName,
+        decimal DosageAmount, DoseUnit DosageUnit, string? Message);
 }

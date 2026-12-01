@@ -12,20 +12,29 @@ export interface Schedule {
   localTime: string;
   daysOfWeek: number;
   isActive: boolean;
+  message: string | null;
 }
+
+export type DoseUnit = "Milligrams" | "Tablets";
 
 export interface Medication {
   id: string;
   name: string;
-  dosage: string;
+  dosageAmount: number;
+  dosageUnit: DoseUnit;
   isActive: boolean;
   schedules: Schedule[];
 }
 
 export interface Alert {
   medicationId: string;
+  scheduleId: string;
+  scheduledUtc: string;
   name: string;
   dosage: string;
+  dosageAmount: number;
+  dosageUnit: DoseUnit;
+  message: string | null;
 }
 
 export interface NextDose {
@@ -65,4 +74,24 @@ export interface AdherenceSummary {
   pending: number;
 }
 
-export type TabId = "today" | "inventory" | "log";
+export type TabId = "today" | "inventory" | "bluetooth" | "log";
+
+export interface BluetoothDiscoveredDevice {
+  address: string;
+  name: string;
+  rssi: number;
+  audioCapable: boolean;
+}
+
+export interface BluetoothState {
+  selectedAddress: string | null;
+  selectedName: string | null;
+  connectedAddress: string | null;
+  connectionStatus: string;
+  scanStatus: string;
+  error: string | null;
+  devices: BluetoothDiscoveredDevice[];
+  updatedAtUtc: string | null;
+  scanStartedAtUtc: string | null;
+  connectionUpdatedAtUtc: string | null;
+}

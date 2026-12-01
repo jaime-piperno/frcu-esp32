@@ -104,7 +104,8 @@ public sealed class ApiIntegrationTests : IAsyncLifetime
         {
             deviceId,
             name = "Losartan",
-            dosage = "50mg",
+            dosageAmount = 50,
+            dosageUnit = "Milligrams",
             isActive = true,
             schedules = Array.Empty<object>()
         });
@@ -115,12 +116,13 @@ public sealed class ApiIntegrationTests : IAsyncLifetime
         {
             deviceId,
             name = "Losartan",
-            dosage = "50mg",
+            dosageAmount = 50,
+            dosageUnit = "Milligrams",
             isActive = true,
             schedules = new[]
             {
-                new { localTime = "08:00", daysOfWeek = 127, isActive = true },
-                new { localTime = "20:00", daysOfWeek = 127, isActive = true }
+                new { localTime = "08:00", daysOfWeek = 127, isActive = true, message = (string?)"Mario, acordate que son las pastillas amarillas" },
+                new { localTime = "20:00", daysOfWeek = 127, isActive = true, message = (string?)null }
             }
         });
         Assert.Equal(HttpStatusCode.Created, create.StatusCode);
@@ -128,25 +130,42 @@ public sealed class ApiIntegrationTests : IAsyncLifetime
         using var medDoc = JsonDocument.Parse(await create.Content.ReadAsStringAsync());
         var medicationId = medDoc.RootElement.GetProperty("id").GetGuid();
         Assert.Equal(2, medDoc.RootElement.GetProperty("schedules").GetArrayLength());
+        Assert.Equal(50m, medDoc.RootElement.GetProperty("dosageAmount").GetDecimal());
+        Assert.Equal("Milligrams", medDoc.RootElement.GetProperty("dosageUnit").GetString());
+        Assert.Equal("Mario, acordate que son las pastillas amarillas",
+            medDoc.RootElement.GetProperty("schedules")[0].GetProperty("message").GetString());
 
         // List by device.
         var list = await client.GetFromJsonAsync<JsonElement>($"/api/medications?deviceId={deviceId}");
         Assert.Contains(list.EnumerateArray(), m => m.GetProperty("id").GetGuid() == medicationId);
 
-        // Update name.
-        var update = await client.PutAsJsonAsync($"/api/medications/{medicationId}", new { name = "Losartan 100mg" });
+        // Update name and structured dose.
+        var update = await client.PutAsJsonAsync($"/api/medications/{medicationId}",
+            new { name = "Losartan", dosageAmount = 2, dosageUnit = "Tablets" });
         Assert.Equal(HttpStatusCode.NoContent, update.StatusCode);
+        var updatedMedication = await client.GetFromJsonAsync<JsonElement>($"/api/medications/{medicationId}");
+        Assert.Equal(2m, updatedMedication.GetProperty("dosageAmount").GetDecimal());
+        Assert.Equal("Tablets", updatedMedication.GetProperty("dosageUnit").GetString());
 
         // Add a third schedule.
         var addSchedule = await client.PostAsJsonAsync($"/api/medications/{medicationId}/schedules",
-            new { localTime = "12:00", daysOfWeek = 127, isActive = true });
+            new { localTime = "12:00", daysOfWeek = 127, isActive = true, message = "  Tomar con agua  " });
         Assert.Equal(HttpStatusCode.Created, addSchedule.StatusCode);
 
         using var schedDoc = JsonDocument.Parse(await addSchedule.Content.ReadAsStringAsync());
         var scheduleId = schedDoc.RootElement.GetProperty("id").GetGuid();
+        Assert.Equal("Tomar con agua", schedDoc.RootElement.GetProperty("message").GetString());
+
+        var updateSchedule = await client.PutAsJsonAsync(
+            $"/api/medications/{medicationId}/schedules/{scheduleId}",
+            new { localTime = "12:00", daysOfWeek = 127, isActive = true, message = "Después del almuerzo" });
+        Assert.Equal(HttpStatusCode.NoContent, updateSchedule.StatusCode);
 
         var schedules = await client.GetFromJsonAsync<JsonElement>($"/api/medications/{medicationId}/schedules");
         Assert.Equal(3, schedules.GetArrayLength());
+        Assert.Contains(schedules.EnumerateArray(), s =>
+            s.GetProperty("id").GetGuid() == scheduleId &&
+            s.GetProperty("message").GetString() == "Después del almuerzo");
 
         // Soft-delete the schedule.
         var deleteSchedule = await client.DeleteAsync($"/api/medications/{medicationId}/schedules/{scheduleId}");
@@ -173,7 +192,8 @@ public sealed class ApiIntegrationTests : IAsyncLifetime
         {
             deviceId,
             name = "Losartan",
-            dosage = "50mg",
+            dosageAmount = 50,
+            dosageUnit = "Milligrams",
             isActive = true,
             schedules = new[] { new { localTime = "08:00", daysOfWeek = 127, isActive = true } }
         });
@@ -193,7 +213,8 @@ public sealed class ApiIntegrationTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, taken.StatusCode);
 
         var events = await client.GetFromJsonAsync<JsonElement>($"/api/events?medicationId={medicationId}");
-        var takenEvent = Assert.Single(events.EnumerateArray());
+        var takenEvent = Assert.Single(events.EnumerateArray(),
+            e => e.GetProperty("type").GetString() == "taken");
         Assert.Equal("taken", takenEvent.GetProperty("type").GetString());
         Assert.Equal(new DateTime(2026, 9, 10, 11, 0, 0, DateTimeKind.Utc),
             takenEvent.GetProperty("scheduledUtc").GetDateTime());
